@@ -324,7 +324,7 @@ void STDescManager::GenerateSTDescs(
 
   // step1, voxelization and plane dection
   std::unordered_map<VOXEL_LOC, OctoTree *> voxel_map; // 体素八叉树地图
-  init_voxel_map(input_cloud, voxel_map);
+  init_voxel_map(input_cloud, voxel_map); // 体素划分，每个体素内进行平面检测，得到平面体素和非平面体素
   pcl::PointCloud<pcl::PointXYZINormal>::Ptr plane_cloud(
       new pcl::PointCloud<pcl::PointXYZINormal>);
   getPlane(voxel_map, plane_cloud); // 获取所有平面体素，转成带法向量的中心点
@@ -333,12 +333,13 @@ void STDescManager::GenerateSTDescs(
   plane_cloud_vec_.push_back(plane_cloud);
 
   // step2, build connection for planes in the voxel map
+  // 建立相邻体素之间的连接关系，方便后续把非平面体素投影到邻近平面上，提取角点
   build_connection(voxel_map);
 
   // step3, extraction corner points
   pcl::PointCloud<pcl::PointXYZINormal>::Ptr corner_points(
       new pcl::PointCloud<pcl::PointXYZINormal>);
-  corner_extractor(voxel_map, input_cloud, corner_points);
+  corner_extractor(voxel_map, input_cloud, corner_points); // 提取关键点(三角形的顶点)
   corner_cloud_vec_.push_back(corner_points);
   // std::cout << "[Description] corners size:" << corner_points->size()
   //           << std::endl;
@@ -516,31 +517,38 @@ void STDescManager::build_connection(
         }
         // 2. 根据邻居类型，设置不同的连接
         auto near = voxel_map.find(neighbor);
-        if (near == voxel_map.end()) { // 2.1 邻居不存在，标记为未连接
+        if (near == voxel_map.end()) { // 2.1 该方向邻居不存在，标记为未连接
           current_octo->is_check_connect_[i] = true;
           current_octo->connect_[i] = false;
-        } else { // 存在该邻居
-          if (!current_octo->is_check_connect_[i]) { // 该邻居尚未检查过
+        } else { // 存在该方向邻居
+          if (!current_octo->is_check_connect_[i]) { // 该方向邻居尚未经过连接检查
             OctoTree *near_octo = near->second;
-            current_octo->is_check_connect_[i] = true;
+            current_octo->is_check_connect_[i] = true; // 标记当前节点该方向邻居已经检查过
+            // 双向标记 这个时候当前节点在邻居节点的反方向也应该标记为已经检查过，避免重复检查！
+            // 计算当前节点在邻居节点的反方向编号(见六个方向的编号)
             int j;
             if (i >= 3) {
               j = i - 3;
             } else {
               j = i + 3;
             }
-            near_octo->is_check_connect_[j] = true; // 双向标记(见六个方向的编号)
-            if (near_octo->plane_ptr_->is_plane_) { // 2.2 邻居也是平面体素
+            near_octo->is_check_connect_[j] = true; // 标记邻居节点的反方向也已经检查过
+            if (near_octo->plane_ptr_->is_plane_) { // 2.2 该方向上的邻居也是平面体素
               // merge near octo
+              // 为什么还要判断相加？
+              // 用 diff 覆盖同向，用 add 覆盖反向：PCA 特征向量的符号是不确定的，同一片墙在不同体素里可能得到 n 和 -n
+              // 因为同一平面的法向量可能正反相反 两者相加为零，说明它们仍表示相同的平面朝向
               Eigen::Vector3d normal_diff = current_octo->plane_ptr_->normal_ -
                                             near_octo->plane_ptr_->normal_;
               Eigen::Vector3d normal_add = current_octo->plane_ptr_->normal_ +
                                            near_octo->plane_ptr_->normal_;
+              
+              // 判断法向是否一致
               if (normal_diff.norm() <
                       config_setting_.plane_merge_normal_thre_ ||
                   normal_add.norm() <
                       config_setting_.plane_merge_normal_thre_) {
-                current_octo->connect_[i] = true;
+                current_octo->connect_[i] = true; // 也要双向标记
                 near_octo->connect_[j] = true;
                 current_octo->connect_tree_[i] = near_octo;
                 near_octo->connect_tree_[j] = current_octo;
@@ -548,9 +556,14 @@ void STDescManager::build_connection(
                 current_octo->connect_[i] = false;
                 near_octo->connect_[j] = false;
               }
-            } else { // 2.3 邻居不是平面体素
-              current_octo->connect_[i] = false;
-              near_octo->connect_[j] = true;
+            } else { // 2.3 该方向上的邻居不是平面体素
+              // 为什么这么设计？
+              // 后面的 corner_extractor() 正好会遍历非平面体素，检查它的 connect_，
+              // 通过 connect_tree_ 找到邻近平面，再使用该平面的中心和法向量，
+              // 将局部点云投影过去提取关键点
+              // 所以这里建立的是: 非平面体素 B → 借用平面体素 A 做投影
+              current_octo->connect_[i] = false; // 平面对非平面：不算同类
+              near_octo->connect_[j] = true;     // 非平面对平面：可以借用 后面可以当投影的候选支撑平面
               near_octo->connect_tree_[j] = current_octo;
             }
           }
@@ -578,6 +591,13 @@ void STDescManager::getPlane(
   }
 }
 
+/**
+ * @brief 从体素地图中提取关键点，供后面构造三角形描述子使用。
+ * 它借用邻近平面，将非平面区域的点投影到二维，提取候选点后再统一筛选
+ * @param voxel_map 八叉树体素地图
+ * @param input_cloud 输入点云
+ * @param corner_points 输出角点
+ */
 void STDescManager::corner_extractor(
     std::unordered_map<VOXEL_LOC, OctoTree *> &voxel_map,
     const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
@@ -587,6 +607,7 @@ void STDescManager::corner_extractor(
       new pcl::PointCloud<pcl::PointXYZINormal>);
 
   // Avoid inconsistent voxel cutting caused by different view point
+  // 3x3x3 neighborhood, 27 voxels in total
   std::vector<Eigen::Vector3i> voxel_round;
   for (int x = -1; x <= 1; x++) {
     for (int y = -1; y <= 1; y++) {
@@ -597,15 +618,20 @@ void STDescManager::corner_extractor(
     }
   }
   for (auto iter = voxel_map.begin(); iter != voxel_map.end(); iter++) {
-    if (!iter->second->plane_ptr_->is_plane_) {
+    // 因为在墙角、结构交界或者复杂边界附近，一个体素里的点可能不再属于同一平面，更可能包含值得描述的结构。
+    // 但要注意，“非平面体素”不等于“一定是墙角”，也可能是曲面、杂物或噪声
+    if (!iter->second->plane_ptr_->is_plane_) { // 遍历非平面体素 
       VOXEL_LOC current_position = iter->first;
       OctoTree *current_octo = iter->second;
       int connect_index = -1;
-      for (int i = 0; i < 6; i++) {
-        if (current_octo->connect_[i]) {
+      for (int i = 0; i < 6; i++) { // 遍历六个方向的邻居，寻找可以借用的平面体素
+        if (current_octo->connect_[i]) { // 从 build_connection 写进来的“借用平面”体素
           connect_index = i;
           OctoTree *connect_octo = current_octo->connect_tree_[connect_index];
           bool use = false;
+          // 被借用的平面体素至少有一个邻居是平面体素，才可以使用它来投影
+          // 就是它是一个跨多体素的连续平面块，而不是单个体素拟合出来的孤立平面片。
+          // 这样可以用它排除噪声或错误平面，避免产生不稳定的法向，进而让角点位置、描述子角度出错
           for (int j = 0; j < 6; j++) {
             if (connect_octo->is_check_connect_[j]) {
               if (connect_octo->connect_[j]) {
@@ -625,6 +651,7 @@ void STDescManager::corner_extractor(
                 current_octo->connect_tree_[connect_index]->plane_ptr_->center_;
             std::vector<Eigen::Vector3d> proj_points;
             // proj the boundary voxel and nearby voxel onto adjacent plane
+            // 遍历附近的 3x3x3 个体素，把它们的点投影到邻近平面上，作为候选角点
             for (auto voxel_inc : voxel_round) {
               VOXEL_LOC connect_project_position = current_position;
               connect_project_position.x += voxel_inc[0];
@@ -635,6 +662,10 @@ void STDescManager::corner_extractor(
                 bool skip_flag = false;
                 if (!voxel_map[connect_project_position]
                          ->plane_ptr_->is_plane_) {
+                  // 某个体素如果已经沿近似相同的法向方向处理过，就跳过，减少重复提取。这里的去重依据是方向
+                  // 一个非平面体素可能同时贴着两片不同朝向的平面（墙角、地面与墙交界）。
+                  // 它会分别被投影两次，但同一批点不会在同一平面上重复投影。
+                  // 若该体素已用与当前法向相近的法向投影过，就跳过。
                   if (voxel_map[connect_project_position]->is_project_) {
                     for (auto normal : voxel_map[connect_project_position]
                                            ->proj_normal_vec_) {
@@ -655,6 +686,7 @@ void STDescManager::corner_extractor(
                     proj_points.push_back(
                         voxel_map[connect_project_position]->voxel_points_[j]);
                     voxel_map[connect_project_position]->is_project_ = true;
+                    // 一个体素可以记录多条法向，支持墙角这类多面交界
                     voxel_map[connect_project_position]
                         ->proj_normal_vec_.push_back(projection_normal);
                   }

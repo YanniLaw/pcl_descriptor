@@ -177,9 +177,9 @@ public:
   std::vector<Eigen::Vector3d> proj_normal_vec_;  // 投影法向量
 
   // check 6 direction: x,y,z,-x,-y,-z
-  bool is_check_connect_[6];  // 是否检查连接
-  bool connect_[6];           // 连接状态
-  OctoTree *connect_tree_[6]; // 连接的八叉树节点指针
+  bool is_check_connect_[6];  // 6个不同的方向是否已经检查过八叉树连接
+  bool connect_[6];           // 6个方向的连接状态
+  OctoTree *connect_tree_[6]; // 6个方向连接的八叉树节点指针
 
   bool is_publish_ = false;  // 是否发布
   OctoTree *leaves_[8];  // 子节点指针
