@@ -592,8 +592,8 @@ void STDescManager::getPlane(
 }
 
 /**
- * @brief 从体素地图中提取关键点，供后面构造三角形描述子使用。
- * 它借用邻近平面，将非平面区域的点投影到二维，提取候选点后再统一筛选
+ * @brief 从体素地图中提取关键点(关键点是由非平面体素产生的)，供后面构造三角形描述子使用。
+ * 从非平面区域收集点，借用邻近平面进行投影，提取候选关键点，最后筛选得到 corner_points
  * @param voxel_map 八叉树体素地图
  * @param input_cloud 输入点云
  * @param corner_points 输出角点
@@ -605,6 +605,9 @@ void STDescManager::corner_extractor(
 
   pcl::PointCloud<pcl::PointXYZINormal>::Ptr prepare_corner_points(
       new pcl::PointCloud<pcl::PointXYZINormal>);
+  // 这里有个地方容易混淆: 六邻域用来选投影平面，27 邻域用来收集点
+  // 收集进 proj_points 的仍是原始三维点，真正的投影发生在 extract_corner() 里
+  // 另外，投影标记在收集点时就会设置，并不保证这次一定提取出了角点
 
   // Avoid inconsistent voxel cutting caused by different view point
   // 3x3x3 neighborhood, 27 voxels in total
@@ -625,10 +628,11 @@ void STDescManager::corner_extractor(
       OctoTree *current_octo = iter->second;
       int connect_index = -1;
       for (int i = 0; i < 6; i++) { // 遍历六个方向的邻居，寻找可以借用的平面体素
-        if (current_octo->connect_[i]) { // 从 build_connection 写进来的“借用平面”体素
+        if (current_octo->connect_[i]) { // 从 build_connection 写进来的“可以借用的"平面体素
           connect_index = i;
-          OctoTree *connect_octo = current_octo->connect_tree_[connect_index];
+          OctoTree *connect_octo = current_octo->connect_tree_[connect_index]; // 该方向上借用的平面体素八叉树
           bool use = false;
+          // 检查该被借用的平面体素八叉树的六个方向邻居，看看它是否至少有一个邻居是平面体素！
           // 被借用的平面体素至少有一个邻居是平面体素，才可以使用它来投影
           // 就是它是一个跨多体素的连续平面块，而不是单个体素拟合出来的孤立平面片。
           // 这样可以用它排除噪声或错误平面，避免产生不稳定的法向，进而让角点位置、描述子角度出错
@@ -643,49 +647,58 @@ void STDescManager::corner_extractor(
           if (use == false) {
             continue;
           }
-          // only project voxels with points num > 10
+          // only project voxels with points num > 10 
+          // 当前选定的非平面体素内的点数必须大于 10，才会进行投影和角点提取
           if (current_octo->voxel_points_.size() > 10) {
+            // 获取当前被借来投影的平面体素的法向量和中心点  其实就是上面的 connect_octo
             Eigen::Vector3d projection_normal =
                 current_octo->connect_tree_[connect_index]->plane_ptr_->normal_;
             Eigen::Vector3d projection_center =
                 current_octo->connect_tree_[connect_index]->plane_ptr_->center_;
             std::vector<Eigen::Vector3d> proj_points;
             // proj the boundary voxel and nearby voxel onto adjacent plane
+            // 以该非平面体素为中心，遍历它周围的 3x3x3 个体素，收集27邻域中的非平面点
             // 遍历附近的 3x3x3 个体素，把它们的点投影到邻近平面上，作为候选角点
             for (auto voxel_inc : voxel_round) {
-              VOXEL_LOC connect_project_position = current_position;
-              connect_project_position.x += voxel_inc[0];
+              VOXEL_LOC connect_project_position = current_position; // current_position 是当前非平面体素的三维索引
+              connect_project_position.x += voxel_inc[0]; // 叠加索引偏移
               connect_project_position.y += voxel_inc[1];
               connect_project_position.z += voxel_inc[2];
-              auto iter_near = voxel_map.find(connect_project_position);
+              auto iter_near = voxel_map.find(connect_project_position); // connect_project_position 是27邻域中某个体素的三维索引
               if (iter_near != voxel_map.end()) {
                 bool skip_flag = false;
+                // 收集27邻域中的非平面体素的非平面点
                 if (!voxel_map[connect_project_position]
                          ->plane_ptr_->is_plane_) {
-                  // 某个体素如果已经沿近似相同的法向方向处理过，就跳过，减少重复提取。这里的去重依据是方向
+                  // 某个体素如果已经沿近似相同的法向方向处理过，就跳过，减少重复提取非平面点。这里的去重依据是法向量的相似性，而不是体素索引。
                   // 一个非平面体素可能同时贴着两片不同朝向的平面（墙角、地面与墙交界）。
                   // 它会分别被投影两次，但同一批点不会在同一平面上重复投影。
                   // 若该体素已用与当前法向相近的法向投影过，就跳过。
                   if (voxel_map[connect_project_position]->is_project_) {
+                    // is_project_ 为true不代表就要跳过(因为有可能沿着其他方向进行了投影)，只有当前被借来投影的平面体素的法向量相近时才跳过
                     for (auto normal : voxel_map[connect_project_position]
-                                           ->proj_normal_vec_) {
+                                           ->proj_normal_vec_) { // 可能沿着多个方向投影
                       Eigen::Vector3d normal_diff = projection_normal - normal;
                       Eigen::Vector3d normal_add = projection_normal + normal;
-                      // check if repeated project
+                      // check if repeated project 方向相近或者相反！
                       if (normal_diff.norm() < 0.5 || normal_add.norm() < 0.5) {
                         skip_flag = true;
                       }
                     }
                   }
-                  if (skip_flag) {
+                  if (skip_flag) { // 跳过的是当前收点体素，随后继续检查其他邻域体素
                     continue;
                   }
+                  // 收集该非平面体素内的点
+                  // 加入点时会同时设置投影标记。两个细节要注意: 
+                  // - 标记在收集点时就设置，并不保证之后一定提取到角点;
+                  // - 当前代码把法向量记录放在逐点循环中，因此同一个方向会重复保存多次
                   for (size_t j = 0; j < voxel_map[connect_project_position]
                                              ->voxel_points_.size();
                        j++) {
                     proj_points.push_back(
                         voxel_map[connect_project_position]->voxel_points_[j]);
-                    voxel_map[connect_project_position]->is_project_ = true;
+                    voxel_map[connect_project_position]->is_project_ = true; // 标记该体素已经被投影过
                     // 一个体素可以记录多条法向，支持墙角这类多面交界
                     voxel_map[connect_project_position]
                         ->proj_normal_vec_.push_back(projection_normal);
@@ -696,7 +709,7 @@ void STDescManager::corner_extractor(
             // here do the 2D projection and corner extraction
             pcl::PointCloud<pcl::PointXYZINormal>::Ptr sub_corner_points(
                 new pcl::PointCloud<pcl::PointXYZINormal>);
-            extract_corner(projection_center, projection_normal, proj_points,
+            extract_corner(projection_center, projection_normal, proj_points, // 27邻域中满足要求的非平面点
                            sub_corner_points);
             for (auto pi : sub_corner_points->points) {
               prepare_corner_points->push_back(pi);
@@ -724,18 +737,34 @@ void STDescManager::corner_extractor(
   }
 }
 
+/**
+ * @brief 真正完成局部投影和取点
+ * 处理一批三维点和一个已经借用的投影平面。
+ * 它把点投到平面上，在二维网格中找点最集中的位置，再把这些位置转回三维，作为候选角点。
+ * 一次调用可以产生多个候选点，也可能一个都没有
+ * @param proj_center 借用的平面体素的中心点，作为平面局部 2D 坐标系的原点
+ * @param proj_normal 借用的平面体素的法向量 n = (A, B, C)
+ * @param proj_points 围绕非平面体素27邻域内选取的非平面待投影点
+ * @param corner_points 输出：提取出的候选 3D 角点云，其中 xyz 为落在平面上的反投影 3D 坐标，normal 为 proj_normal，intensity 为该角点对应 2D 像素格内的落点计数
+ */
 void STDescManager::extract_corner(
     const Eigen::Vector3d &proj_center, const Eigen::Vector3d proj_normal,
     const std::vector<Eigen::Vector3d> proj_points,
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr &corner_points) {
-
+  // step1: 构造投影平面方程与局部 2D 正交坐标系
   double resolution = config_setting_.proj_image_resolution_;
   double dis_threshold_min = config_setting_.proj_dis_min_;
   double dis_threshold_max = config_setting_.proj_dis_max_;
   double A = proj_normal[0];
   double B = proj_normal[1];
-  double C = proj_normal[2];
+  double C = proj_normal[2]; // 平面方程 ax + by + cz + d = 0，计算d
   double D = -(A * proj_center[0] + B * proj_center[1] + C * proj_center[2]);
+
+  // 在平面内构造正交基 x_axis y_axis
+  // 找一个满足 𝐧 · x_axis = 0 的向量，分三种情况避免除零: 
+  // - 若 C ≠ 0：取 (1,  1,  -(A + B)/C)；
+  // - 否则若 B ≠ 0：取 (1,  -A/B,  0)；
+  // - 否则（法向量平行于 X 轴）：取 (0,  1,  0)
   Eigen::Vector3d x_axis(1, 1, 0);
   if (C != 0) {
     x_axis[2] = -(A + B) / C;
@@ -745,9 +774,11 @@ void STDescManager::extract_corner(
     x_axis[0] = 0;
     x_axis[1] = 1;
   }
-  x_axis.normalize();
+  x_axis.normalize(); // 对 𝐱_{axis} 单位化
+  // 通过叉积得到正交轴 𝐲_{axis} = normalize(𝐧 × 𝐱_{axis})
   Eigen::Vector3d y_axis = proj_normal.cross(x_axis);
-  y_axis.normalize();
+  y_axis.normalize(); // 对 𝐲_{axis} 单位化
+  // 预计算平移截距，便于后续快速把平面上的 3D 点映射到以 𝐩₀ 为原点的局部 2D 坐标
   double ax = x_axis[0];
   double bx = x_axis[1];
   double cx = x_axis[2];
@@ -759,6 +790,7 @@ void STDescManager::extract_corner(
   double dy =
       -(ay * proj_center[0] + by * proj_center[1] + cy * proj_center[2]);
   std::vector<Eigen::Vector2d> point_list_2d;
+  // step2: 距离过滤与 3D → 2D 正交投影
   for (size_t i = 0; i < proj_points.size(); i++) {
     double x = proj_points[i][0];
     double y = proj_points[i][1];

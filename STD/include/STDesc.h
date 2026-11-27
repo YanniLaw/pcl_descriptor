@@ -174,7 +174,7 @@ public:
   int octo_state_; // 0 is end of tree, 1 is not
   int merge_num_ = 0; // 合并的节点数量
   bool is_project_ = false;  // 是否投影
-  std::vector<Eigen::Vector3d> proj_normal_vec_;  // 投影法向量
+  std::vector<Eigen::Vector3d> proj_normal_vec_;  // 投影法向量列表
 
   // check 6 direction: x,y,z,-x,-y,-z
   bool is_check_connect_[6];  // 6个不同的方向是否已经检查过八叉树连接
