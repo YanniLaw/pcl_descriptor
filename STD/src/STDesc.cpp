@@ -356,6 +356,15 @@ void STDescManager::GenerateSTDescs(
   return;
 }
 
+/**
+ * @brief  用当前关键点云的 STD 描述子，在历史中找出最可能是同一地点的关键点云，并估计把当前点云对齐到历史点云的变换
+ * 它采用经典的“哈希粗检索 → 三角形几何一致性验证（RANSAC 投票）→ 平面重合度精检”三层漏斗架构，
+ * 同时输出回环帧 ID、置信度得分和 6-DoF 相对位姿
+ * @param stds_vec        in: 当前关键帧的描述子
+ * @param loop_result     out: (-1,0) 无回环 / (匹配帧id, 得分)
+ * @param loop_transform  out: (t, R)
+ * @param loop_std_pair   out: 内点描述子对
+ */
 void STDescManager::SearchLoop(
     const std::vector<STDesc> &stds_vec, std::pair<int, double> &loop_result,
     std::pair<Eigen::Vector3d, Eigen::Matrix3d> &loop_transform,
@@ -397,7 +406,7 @@ void STDescManager::SearchLoop(
   // std::cout << "[Time] candidate selector: " << time_inc(t2, t1)
   //           << " ms, candidate verify: " << time_inc(t3, t2) << "ms"
   //           << std::endl;
-
+  // 找到最优候选帧后，检查其得分是否超过阈值，若超过则输出回环结果，否则输出无回环
   if (best_score > config_setting_.icp_threshold_) {
     loop_result = std::pair<int, double>(best_candidate_id, best_score);
     loop_transform = best_transform;
@@ -719,8 +728,10 @@ void STDescManager::corner_extractor(
       }
     }
   }
+  // 对候选角点执行非极大值抑制(NMS，投票去重)，得到最终的角点集合
   non_maxi_suppression(prepare_corner_points);
 
+  // 把角点数量硬性压到 maximum_corner_num_ 以内，且保留"投票数最高"的那批
   if (config_setting_.maximum_corner_num_ > prepare_corner_points->size()) {
     corner_points = prepare_corner_points;
   } else {
@@ -781,7 +792,7 @@ void STDescManager::extract_corner(
   // 预计算平移截距，便于后续快速把平面上的 3D 点映射到以 𝐩₀ 为原点的局部 2D 坐标
   double ax = x_axis[0];
   double bx = x_axis[1];
-  double cx = x_axis[2];
+  double cx = x_axis[2]; // dx / dy 就是把原点从世界原点挪到 proj_center
   double dx =
       -(ax * proj_center[0] + bx * proj_center[1] + cx * proj_center[2]);
   double ay = y_axis[0];
@@ -795,12 +806,14 @@ void STDescManager::extract_corner(
     double x = proj_points[i][0];
     double y = proj_points[i][1];
     double z = proj_points[i][2];
-    double dis = fabs(x * A + y * B + z * C + D);
+    double dis = fabs(x * A + y * B + z * C + D); // 点到平面的距离
     if (dis < dis_threshold_min || dis > dis_threshold_max) {
       continue;
     }
     Eigen::Vector3d cur_project;
-
+    // 求3D垂足: x' = (-A * (B * y + C * z + D) + x * (B^2 + C^2)) / (A^2 + B^2 + C^2)
+    // 即标准的点到平面正交投影垂足
+    // p_project = p - n * (n.dot(p) + D) / n.squaredNorm()
     cur_project[0] = (-A * (B * y + C * z + D) + x * (B * B + C * C)) /
                      (A * A + B * B + C * C);
     cur_project[1] = (-B * (A * x + C * z + D) + y * (A * A + C * C)) /
@@ -811,13 +824,20 @@ void STDescManager::extract_corner(
     p.x = cur_project[0];
     p.y = cur_project[1];
     p.z = cur_project[2];
+    // 把平面上的 3D 点映射到局部 2D 坐标系中，得到二维点
+    // 注意：这里 project_x 实际投影在 y_axis 上，project_y 投影在 x_axis 上
+    // project_x = (p_cur- p0)⋅y_axis,  project_y = (p_cur-p0)⋅x_axis
     double project_x =
         cur_project[0] * ay + cur_project[1] * by + cur_project[2] * cy + dy;
     double project_y =
         cur_project[0] * ax + cur_project[1] * bx + cur_project[2] * cx + dx;
     Eigen::Vector2d p_2d(project_x, project_y);
     point_list_2d.push_back(p_2d);
+    // 这里 cur_project 和 project_x 的区别主要在于cur_project 是世界坐标系下的 3D 点，
+    // 而 project_x/project_y 是局部平面坐标系下的 2D 点(原点在 proj_center，x 轴沿 x_axis，y 轴沿 y_axis)
+    // p_cur = p0 + project_x * y_axis + project_y * x_axis
   }
+  // bounding box
   double min_x = 10;
   double max_x = -10;
   double min_y = 10;
@@ -825,6 +845,7 @@ void STDescManager::extract_corner(
   if (point_list_2d.size() <= 5) {
     return;
   }
+  // step3: 计算包围盒与 2D 栅格化统计
   for (auto pi : point_list_2d) {
     if (pi[0] < min_x) {
       min_x = pi[0];
@@ -840,12 +861,15 @@ void STDescManager::extract_corner(
     }
   }
   // segment project cloud with a fixed resolution
-  int segmen_base_num = 5;
-  double segmen_len = segmen_base_num * resolution;
+  int segmen_base_num = 5; // 一个粗块 = 5x5 个 细栅格
+  double segmen_len = segmen_base_num * resolution; // 一个粗块的边长（米）
+  // 两个方向上粗块的个数
   int x_segment_num = (max_x - min_x) / segmen_len + 1;
   int y_segment_num = (max_y - min_y) / segmen_len + 1;
+  // 两个方向上细栅格的个数 (多加的 segmen_base_num 作为 padding，确保后续按 5×5 整块遍历到 x_segment_num * 5 - 1 时严格不越界)
   int x_axis_len = (int)((max_x - min_x) / resolution + segmen_base_num);
   int y_axis_len = (int)((max_y - min_y) / resolution + segmen_base_num);
+  // 初始化二维数组，存储每个细栅格内的点、点数、梯度、平均坐标等信息
   std::vector<Eigen::Vector2d> img_container[x_axis_len][y_axis_len];
   double img_count_array[x_axis_len][y_axis_len] = {0};
   double gradient_array[x_axis_len][y_axis_len] = {0};
@@ -870,6 +894,7 @@ void STDescManager::extract_corner(
     img_container[x_index][y_index].push_back(point_list_2d[i]);
   }
   // calc gradient
+  // step4: 计算 8-邻域梯度图 - 其实就是点数之差
   for (int x = 0; x < x_axis_len; x++) {
     for (int y = 0; y < y_axis_len; y++) {
       double gradient = 0;
@@ -890,13 +915,15 @@ void STDescManager::extract_corner(
         }
       }
       if (cnt != 0) {
-        gradient_array[x][y] = gradient * 1.0 / cnt;
+        gradient_array[x][y] = gradient * 1.0 / cnt; // 平均梯度
       } else {
         gradient_array[x][y] = 0;
       }
     }
   }
   // extract corner by gradient
+  // step5：按粗块(5×5细栅格)提取局部峰值
+  // 这种 5×5 分块取最大值的操作，本质上是一次2D 粗粒度局部非极大值抑制，保证每块区域最多产出一个候选角点
   std::vector<int> max_gradient_vec;
   std::vector<int> max_gradient_x_index_vec;
   std::vector<int> max_gradient_y_index_vec;
@@ -907,26 +934,29 @@ void STDescManager::extract_corner(
       double max_gradient = 0;
       int max_gradient_x_index = -10;
       int max_gradient_y_index = -10;
+      // 在每个粗块(5x5细栅格)内，查找像素点计数(而非 gradient_array） 最大的细栅格
       for (int x_index = x_segment_index * segmen_base_num;
            x_index < (x_segment_index + 1) * segmen_base_num; x_index++) {
         for (int y_index = y_segment_index * segmen_base_num;
              y_index < (y_segment_index + 1) * segmen_base_num; y_index++) {
-          if (img_count_array[x_index][y_index] > max_gradient) {
+          if (img_count_array[x_index][y_index] > max_gradient) { // 没有用到梯度！！！！
             max_gradient = img_count_array[x_index][y_index];
             max_gradient_x_index = x_index;
             max_gradient_y_index = y_index;
           }
         }
       }
+      // 若粗块内最大点计数满足阈值要求，则记录该像素的计数和行列索引(细栅格)作为候选角点
       if (max_gradient >= config_setting_.corner_thre_) {
         max_gradient_vec.push_back(max_gradient);
-        max_gradient_x_index_vec.push_back(max_gradient_x_index);
+        max_gradient_x_index_vec.push_back(max_gradient_x_index); // 细栅格的行列索引！！！
         max_gradient_y_index_vec.push_back(max_gradient_y_index);
       }
     }
   }
   // filter out line
   // calc line or not
+  // step6: 线特征过滤（已注释关闭）与亚像素反投影回 3D
   std::vector<Eigen::Vector2i> direction_list;
   Eigen::Vector2i d(0, 1);
   direction_list.push_back(d);
@@ -941,8 +971,11 @@ void STDescManager::extract_corner(
     for (int j = 0; j < 4; j++) {
       Eigen::Vector2i p(max_gradient_x_index_vec[i],
                         max_gradient_y_index_vec[i]);
+      // 取该方向上相对的两个邻格(四个方向合起来会检查周围的八个邻格)
       Eigen::Vector2i p1 = p + direction_list[j];
       Eigen::Vector2i p2 = p - direction_list[j];
+      // 它比较候选细栅格两侧邻栅格的点数，阈值是候选栅格点数的一半。
+      // 这是想判断候选点是否位于一条连续的线状结构上，并据此排除线特征。
       int threshold = img_count_array[p[0]][p[1]] / 2;
       if (img_count_array[p1[0]][p1[1]] >= threshold &&
           img_count_array[p2[0]][p2[1]] >= threshold) {
@@ -952,6 +985,7 @@ void STDescManager::extract_corner(
       }
     }
     if (is_add) {
+      // 这里的 px 和 py 计算出来就是在 step3 中计算的每个细栅格内所有投影点的平均坐标
       double px = mean_x_array[max_gradient_x_index_vec[i]]
                               [max_gradient_y_index_vec[i]] /
                   img_count_array[max_gradient_x_index_vec[i]]
@@ -960,7 +994,7 @@ void STDescManager::extract_corner(
                               [max_gradient_y_index_vec[i]] /
                   img_count_array[max_gradient_x_index_vec[i]]
                                  [max_gradient_y_index_vec[i]];
-      // reproject on 3D space
+      // reproject on 3D space，反投影回3D位置
       Eigen::Vector3d coord = py * x_axis + px * y_axis + proj_center;
       pcl::PointXYZINormal pi;
       pi.x = coord[0];
@@ -976,6 +1010,15 @@ void STDescManager::extract_corner(
   return;
 }
 
+/**
+ * @brief 对 corner_extractor 汇总得到的所有候选 3D 角点执行三维空间非极大值抑制（3DNMS），
+ * 剔除空间上过于接近的冗余/弱响应角点
+ * 它解决的问题是重复角点：上游 extract_corner 是"每个体素 × 每条法向平面"各投影一次（STDesc.cpp），
+ * 一个墙角会被多个相邻体素投影多次，产生一堆坐标几乎重合、强度不同的角点。
+ * 若直接拿去建描述子，会得到大量冗余 STD。
+ * 这个函数用一个基于半径的 3D 局部非极大值抑制把它们压成一个。
+ * @param corner_points 就地修改，输入是候选角点，输出是经过非极大值抑制后的角点 
+ */
 void STDescManager::non_maxi_suppression(
     pcl::PointCloud<pcl::PointXYZINormal>::Ptr &corner_points) {
   std::vector<bool> is_add_vec;
@@ -989,9 +1032,10 @@ void STDescManager::non_maxi_suppression(
   kd_tree.setInputCloud(prepare_key_cloud);
   std::vector<int> pointIdxRadiusSearch;
   std::vector<float> pointRadiusSquaredDistance;
-  double radius = config_setting_.non_max_suppression_radius_;
+  double radius = config_setting_.non_max_suppression_radius_; // 3D 非极大值抑制的半径阈值
   for (size_t i = 0; i < prepare_key_cloud->size(); i++) {
     pcl::PointXYZINormal searchPoint = prepare_key_cloud->points[i];
+    // 在半径 radius 内搜索邻居点，返回邻居点索引和距离平方
     if (kd_tree.radiusSearch(searchPoint, radius, pointIdxRadiusSearch,
                              pointRadiusSquaredDistance) > 0) {
       Eigen::Vector3d pi(searchPoint.x, searchPoint.y, searchPoint.z);
@@ -1000,9 +1044,14 @@ void STDescManager::non_maxi_suppression(
             prepare_key_cloud->points[pointIdxRadiusSearch[j]].x,
             prepare_key_cloud->points[pointIdxRadiusSearch[j]].y,
             prepare_key_cloud->points[pointIdxRadiusSearch[j]].z);
-        if (pointIdxRadiusSearch[j] == i) {
+        if (pointIdxRadiusSearch[j] == i) { // 自己和自己比较，跳过
           continue;
         }
+        // 表示半径内存在响应不弱于自己的其他角点，点 i 不是严格局部极大值，被抑制
+        // intensity 是extract_corner 里写入的该栅格累计的落点计数。
+        // 代表"这个角点被多少条投影线投票支持"，投票越多越可信。所以这实质是按置信度投票做去重
+        // TODO: 这里的抑制条件是 <=，也就是如果有相同强度的点，就会被抑制掉。可以考虑改成 <，保留一个强度相同的点。
+        // if (I_i < I_j || (I_i == I_j && i > j))；或改用按 intensity 降序遍历的贪心 NMS
         if (prepare_key_cloud->points[i].intensity <=
             prepare_key_cloud->points[pointIdxRadiusSearch[j]].intensity) {
           is_add_vec[i] = false;
@@ -1019,13 +1068,20 @@ void STDescManager::non_maxi_suppression(
   return;
 }
 
+/**
+ * @brief 将提取出的 3D 角点组织成具有 SE(3)旋转平移不变性的稳定三角形描述子
+ * 
+ * @param corner_points 输入的 3D 角点云，已经经过非极大值抑制
+ * @param stds_vec 输出的稳定三角形描述子集合
+ */
 void STDescManager::build_stdesc(
     const pcl::PointCloud<pcl::PointXYZINormal>::Ptr &corner_points,
     std::vector<STDesc> &stds_vec) {
   stds_vec.clear();
+  // scale 用于把物理边长缩放成哈希网格单位 std_side_resolution_边长离散化分辨率
   double scale = 1.0 / config_setting_.std_side_resolution_;
-  int near_num = config_setting_.descriptor_near_num_;
-  double max_dis_threshold = config_setting_.descriptor_max_len_;
+  int near_num = config_setting_.descriptor_near_num_; // 每个角点搜索的最近邻个数（含自身）
+  double max_dis_threshold = config_setting_.descriptor_max_len_; // 三角形边长允许的上下界
   double min_dis_threshold = config_setting_.descriptor_min_len_;
   std::unordered_map<VOXEL_LOC, bool> feat_map;
   pcl::KdTreeFLANN<pcl::PointXYZINormal>::Ptr kd_tree(
@@ -1038,6 +1094,8 @@ void STDescManager::build_stdesc(
     pcl::PointXYZINormal searchPoint = corner_points->points[i];
     if (kd_tree->nearestKSearch(searchPoint, near_num, pointIdxNKNSearch,
                                 pointNKNSquaredDistance) > 0) {
+      // pointIdxNKNSearch[0] 就是 searchPoint本身，所以下面的循环从 m=1 开始，避免重复使用自身
+      // 用双层循环从其余 near_num - 1 个近邻中任选两点 (p₂, p₃)，与 p₁ 组成候选三角形
       for (int m = 1; m < near_num - 1; m++) {
         for (int n = m + 1; n < near_num; n++) {
           pcl::PointXYZINormal p1 = searchPoint;
@@ -1055,25 +1113,36 @@ void STDescManager::build_stdesc(
           Eigen::Vector3d normal_add2(p3.normal_x + p2.normal_x,
                                       p3.normal_y + p2.normal_y,
                                       p3.normal_z + p2.normal_z);
+          // 计算三角形的三条边长，判断是否在允许的边长范围内
           double a = sqrt(pow(p1.x - p2.x, 2) + pow(p1.y - p2.y, 2) +
                           pow(p1.z - p2.z, 2));
           double b = sqrt(pow(p1.x - p3.x, 2) + pow(p1.y - p3.y, 2) +
                           pow(p1.z - p3.z, 2));
           double c = sqrt(pow(p3.x - p2.x, 2) + pow(p3.y - p2.y, 2) +
                           pow(p3.z - p2.z, 2));
+          // 边长范围过滤
+          // 过滤过短边：防止角点定位误差被放大，导致解算旋转不稳定
+          // 过滤过长边：防止跨度太大受局部遮挡或运动畸变影响
           if (a > max_dis_threshold || b > max_dis_threshold ||
               c > max_dis_threshold || a < min_dis_threshold ||
               b < min_dis_threshold || c < min_dis_threshold) {
             continue;
           }
           // re-range the vertex by the side length
+          // 三边升序排序与顶点规范重排
+          // 为了在把三边排序成 a ≤ b ≤ c 后依然知道每个规范顶点 A, B, C 对应原始的哪一个
+          // 点（p₁, p₂ 还是 p₃），代码设计了一套非常巧妙的边-顶点掩码向量 l1, l2, l3
+          // 1. 初始编码: 3 个槽位分别代表顶点 p₁, p₂, p₃，非零表示该顶点在对应边上，0 表示不在
           double temp;
           Eigen::Vector3d A, B, C;
           Eigen::Vector3i l1, l2, l3;
           Eigen::Vector3i l_temp;
-          l1 << 1, 2, 0;
-          l2 << 1, 0, 3;
-          l3 << 0, 2, 3;
+          l1 << 1, 2, 0; // 边a (连接 p₁, p₂) 对应的顶点掩码向量
+          l2 << 1, 0, 3; // 边b (连接 p₁, p₃) 对应的顶点掩码向量
+          l3 << 0, 2, 3; // 边c (连接 p₂, p₃) 对应的顶点掩码向量
+          // 2. 三步冒泡排序并同步交换掩码(边长的规范化排序，保证置换不变性)
+          // 依次比较 (a,b)、(b,c)、(a,b)，每次交换边长时同步交换对应的 l1, l2, l3
+          // 排序后：l1 对应最短边 a，l2 对应中等边 b，l3 对应最长边 c
           if (a > b) {
             temp = a;
             a = b;
@@ -1099,14 +1168,24 @@ void STDescManager::build_stdesc(
             l2 = l_temp;
           }
           // check augnmentation
+          // 3. 通过“两条边的唯一公共顶点”还原 A, B, C
           pcl::PointXYZ d_p;
           d_p.x = a * 1000;
           d_p.y = b * 1000;
           d_p.z = c * 1000;
+          // 将排序后的三边长放大 1000 倍（毫米级量化）构造哈希键
           VOXEL_LOC position((int64_t)d_p.x, (int64_t)d_p.y, (int64_t)d_p.z);
           auto iter = feat_map.find(position);
           Eigen::Vector3d normal_1, normal_2, normal_3;
+          // 当 p₁, p₂, p₃ 互为近邻时，外层循环遍历到这 3 个点会各自把同一个三角形构造一遍
+          // 仅当 feat_map.find(position) == feat_map.end() 时才构造并加入 stds_vec
           if (iter == feat_map.end()) {
+            // 任意两条不同的边各自只缺少不同的 1 个顶点，因此它们的掩码向量在 3 个槽位里不会出现 0 == 0，
+            // 有且仅有唯一一个槽位相等（正是它们的公共顶点）
+            // 顶点 A = 最短边 l1 与中等边 l2 的交点（即最长边 c 的对角顶点）：看 l1[k] == l2[k]；
+            // 顶点 B = 最短边 l1 与最长边 l3 的交点（即中等边 b 的对角顶点）：看 l1[k] == l3[k]；
+            // 顶点 C = 中等边 l2 与最长边 l3 的交点（即最短边 a 的对角顶点）：看 l2[k] == l3[k]。
+            // 最终规范几何关系恒满足：|AB| = a ≤ |AC| = b ≤ |BC| = c，同时同步取出三顶点的法向量 n
             Eigen::Vector3d vertex_attached;
             if (l1[0] == l2[0]) {
               A << p1.x, p1.y, p1.z;
@@ -1147,6 +1226,13 @@ void STDescManager::build_stdesc(
               normal_3 << p3.normal_x, p3.normal_y, p3.normal_z;
               vertex_attached[2] = p3.intensity;
             }
+            // 4. 帧内重复三角形去重
+            // 旋转和平移会改变顶点坐标，但保持三条边长。
+            // 后面的 SearchLoop() 因此可以先用边长查找相似三角形，再利用匹配顶点的三维坐标估计对齐变换
+            // 不变性来源：
+            // 1. 平移/旋转：只用边长、质心、法向点积，全部是内蕴量；
+            // 2. 顶点置换：由前面的排序规范化 + 公共顶点规则保证；
+            // 3. 尺度量化：side_length_ 统一除以 std_side_resolution_，使哈希 key 是整数栅格
             STDesc single_descriptor;
             single_descriptor.vertex_A_ = A;
             single_descriptor.vertex_B_ = B;

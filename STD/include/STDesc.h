@@ -66,16 +66,16 @@ typedef struct STDesc {
   // projection angle between vertices
   Eigen::Vector3d angle_;
 
-  Eigen::Vector3d center_;
-  unsigned int frame_id_;
+  Eigen::Vector3d center_;    // 三角形质心
+  unsigned int frame_id_;     // 帧ID
 
-  // three vertexs
+  // three vertexs，顶点坐标
   Eigen::Vector3d vertex_A_;
   Eigen::Vector3d vertex_B_;
   Eigen::Vector3d vertex_C_;
 
   // some other inform attached to each vertex,e.g., intensity
-  Eigen::Vector3d vertex_attached_;
+  Eigen::Vector3d vertex_attached_; // 角点提取时对应投影格的点数
 } STDesc;
 
 // plane structure for corner point extraction
